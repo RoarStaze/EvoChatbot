@@ -1,3 +1,64 @@
 # EvoChatbot
 
-Experimental human-language adaptation of the pretrained Evo 2 genomic sequence model. No separate chatbot is used.
+**Experimental, not a trained chatbot.** This project adapts a real pretrained Evo 2 genomic model to human-language generation without delegating responses to a conventional LLM.
+
+## Design
+
+UTF-8 bytes → newly initialized 258-token embedding (256 bytes + BOS/EOS) → frozen Evo 2 1B StripedHyena 2 backbone → newly initialized 258-token prediction head → human-readable text.
+
+The first phase trains approximately 990,720 interface parameters; the pretrained internal layers remain frozen. The original nucleotide input/output are bypassed, not used to generate DNA. No base weights are redistributed. The model source is the unofficial [Aquiles-ai PyTorch port](https://huggingface.co/Aquiles-ai/Evo2-1B-Base) of the [official Evo 2](https://github.com/ArcInstitute/evo2) checkpoint. The loader resolves and records the upstream immutable revision. Review its custom Python code before explicitly allowing remote execution. The port is not independently validated here. No attention mask or KV cache is used; an initial prefix invariance check guards against obvious future-token leakage. Single-example batches avoid padding. The original checkpoint may need several GB of VRAM; training can exceed 6 GB because input gradients still traverse all layers. CUDA compatibility and memory must be measured on the target machine.
+
+## Windows (PowerShell, Python 3.11)
+
+Install a CUDA-enabled PyTorch build appropriate for the NVIDIA driver using https://pytorch.org/get-started/locally/ before installing the remaining dependencies if necessary.
+
+```powershell
+git clone https://github.com/RoarStaze/EvoChatbot.git
+cd EvoChatbot
+py -3.11 -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+& .\.venv\Scripts\python.exe -m unittest discover -s tests
+& .\.venv\Scripts\python.exe -c "import torch; print(torch.cuda.is_available())"
+```
+
+### First GPU smoke test
+
+Review the upstream model code and only then authorize loading:
+
+```powershell
+& .\.venv\Scripts\python.exe run.py train --device cuda --allow-remote-code --train data/demo_train.jsonl --val data/demo_val.jsonl --context 64 --steps 2 --out artifacts/smoke.pt
+```
+
+The tiny demonstration dataset tests the actual forward/backward path; two steps cannot teach language. If CUDA runs out of memory, use a shorter context or a larger GPU. CPU is available but slow and RAM-intensive.
+
+### Train on real text
+
+Supply distinct UTF-8 JSONL files, one bounded example per line: `{"text":"A sample paragraph."}`. Use rights-cleared natural-language data, not biological sequences. Split long examples into records shorter than the chosen byte context. Validation must use separate documents; the loader rejects exact cross-split duplicate texts.
+
+```powershell
+& .\.venv\Scripts\python.exe run.py train --mode text --train data/train_text.jsonl --val data/val_text.jsonl --device cuda --allow-remote-code --context 128 --steps 1000 --out artifacts/text.pt
+```
+
+Then supply conversation JSONL with `{"prompt":"Question","response":"Answer"}`. Conversation training masks the prompt and learns response bytes plus EOS.
+
+```powershell
+& .\.venv\Scripts\python.exe run.py train --mode chat --init artifacts/text.pt --train data/train_chat.jsonl --val data/val_chat.jsonl --device cuda --allow-remote-code --context 128 --steps 1000 --out artifacts/chat.pt
+& .\.venv\Scripts\python.exe run.py chat --checkpoint artifacts/chat.pt --device cuda --allow-remote-code
+```
+
+These step counts are examples, not a claim that they are sufficient. The checkpoint stores only the learned language interface and metadata, not optimizer state. Warm-start is not exact training resumption. Chat is single-turn and greedy, and it recomputes the prefix. Generated text may be meaningless. Do not use as a reliable assistant.
+
+## Research milestones
+
+1. Verify genuine checkpoint loading, finite gradients, device memory, causal behavior and saved adapter reload.
+2. Compare held-out byte loss against an identically initialized random-backbone control, and then a trained-from-scratch baseline under matched data and compute. Exact duplicate checks are insufficient to prevent semantic contamination.
+3. Measure learning curves on a much larger rights-cleared language corpus; test context lengths and staged adaptation.
+4. Only if warranted, explore text-only parameter-efficient adaptation of internal layers and assess held-out conversation accuracy. No evidence of superior reasoning exists yet.
+
+## References
+
+- Official Evo 2 checkpoint: https://huggingface.co/arcinstitute/evo2_1b_base
+- Original paper: https://doi.org/10.1038/s41586-026-10176-5
+- Third-party PyTorch port source: https://github.com/Aquiles-ai/Evo2-transformers
+
+Upstream model and code remain subject to their respective licenses and use terms.
