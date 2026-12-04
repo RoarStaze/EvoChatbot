@@ -1,5 +1,6 @@
 """Text-only adaptation and inference using a frozen Evo 2 backbone."""
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -8,6 +9,8 @@ from pathlib import Path
 
 import torch
 from evochat import ByteChat, record, objective, assert_causal, prompt_ids, generate
+
+from batching import PrefixBuckets, batch_loss, evaluate_batches, assert_batch_independent
 
 BASE = 'Aquiles-ai/Evo2-1B-Base'
 FORMAT = 1
@@ -93,7 +96,7 @@ def apply(model, state):
     model.embedding.load_state_dict(state['embedding'], strict=True)
     model.head.load_state_dict(state['head'], strict=True)
 
-def save(path, model, sha, args, initial, final):
+def save(path, model, sha, args, initial, final, progress):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + '.tmp')
@@ -101,49 +104,87 @@ def save(path, model, sha, args, initial, final):
                 'embedding': model.embedding.state_dict(),
                 'head': model.head.state_dict(),
                 'mode': args.mode, 'context': args.context,
-                'steps': args.steps, 'seed': args.seed, 'objective': 'prefix_only_v1',
+                'steps': progress['step'], 'seed': args.seed, 'objective': 'prefix_batched_v2',
+                'progress': progress,
                 'validation_before': initial, 'validation_after': final}, temp)
     temp.replace(path)
 
 def train(args):
-    if not 8 <= args.context <= 8192 or args.steps < 1 or args.lr <= 0:
+    if not 8 <= args.context <= 8192 or args.steps < 1 or not math.isfinite(args.lr) or args.lr <= 0:
         raise ValueError('Invalid context, steps or learning rate')
+    if args.batch_size < 1 or args.save_every < 1:
+        raise ValueError('Batch size and checkpoint interval must be positive')
     train_rows, train_keys = dataset(args.train, args.mode, args.context)
     val_rows, val_keys = dataset(args.val, args.mode, args.context)
     if train_keys & val_keys:
         raise ValueError('Exact prompt/text overlap between train and validation')
-    state = restore(args.init) if args.init else None
+    train_buckets, val_buckets = PrefixBuckets(train_rows), PrefixBuckets(val_rows)
+    state = restore(args.resume or args.init) if (args.resume or args.init) else None
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
     device = device_for(args.device)
     revision = state['revision'] if state else args.revision
+    config = {'mode': args.mode, 'context': args.context, 'lr': args.lr,
+              'batch_size': args.batch_size, 'seed': args.seed, 'device': str(device),
+              'train_sha256': hashlib.sha256(Path(args.train).read_bytes()).hexdigest(),
+              'val_sha256': hashlib.sha256(Path(args.val).read_bytes()).hexdigest()}
+    progress = state.get('progress') if args.resume else None
+    if args.resume and (not progress or progress.get('config') != config):
+        raise ValueError('Resume requires a batched checkpoint with the same dataset and training configuration. Use --init for a new run.')
     model, sha = load_model(revision, device, args.allow_remote_code)
     if state:
         if sha != state['revision']:
             raise RuntimeError('Checkpoint revision mismatch')
         apply(model, state)
+    if args.batch_size > 1:
+        try:
+            assert_batch_independent(model)
+        except AssertionError as exc:
+            raise RuntimeError('Batch isolation probe failed; rerun with --batch-size 1') from exc
+        print('Batch isolation probe passed.', flush=True)
     params = [p for p in model.parameters() if p.requires_grad]
     print('Trainable parameters:', sum(p.numel() for p in params), flush=True)
     optimizer = torch.optim.AdamW(params, lr=args.lr)
-    print('Objective: prefix-only; one sampled response byte per optimizer step; validation scores all target bytes.', flush=True)
-    initial = evaluate(model, val_rows)
+    start = 0
+    if progress:
+        start = progress['step']
+        optimizer.load_state_dict(progress['optimizer'])
+        rng.setstate(progress['rng'])
+        torch.set_rng_state(progress['torch_rng'])
+        if device.type == 'cuda':
+            torch.cuda.set_rng_state(progress['cuda_rng'], device=device)
+        initial = state['validation_before']
+        print(f'Resuming from optimizer step {start}', flush=True)
+    else:
+        initial = evaluate_batches(model, val_buckets, args.batch_size)
+    if start >= args.steps:
+        raise ValueError('--steps must exceed the saved step when resuming')
+    print(f'Objective: independent prefixes; {args.batch_size} sampled targets/update; {val_buckets.count} validation targets.', flush=True)
     print(f'Validation before: {initial:.6f}', flush=True)
-    for step in range(1, args.steps + 1):
-        ids, labels = rng.choice(train_rows)
+
+    def checkpoint(step, final=None):
+        progress = {'step': step, 'config': config, 'optimizer': optimizer.state_dict(),
+                    'rng': rng.getstate(), 'torch_rng': torch.get_rng_state(),
+                    'cuda_rng': torch.cuda.get_rng_state(device) if device.type == 'cuda' else None}
+        save(args.out, model, sha, args, initial, final, progress)
+        print(f'Saved checkpoint at step {step}: {args.out}', flush=True)
+
+    for step in range(start + 1, args.steps + 1):
         optimizer.zero_grad(set_to_none=True)
-        target_index = rng.choice([i for i in range(1, len(labels)) if labels[i] != -100])
-        loss, _ = objective(model, ids, labels, target_index=target_index)
+        batch = train_buckets.sample(rng, args.batch_size)
+        loss = batch_loss(model, train_rows, batch)
         if not torch.isfinite(loss):
             raise RuntimeError('Non-finite training loss')
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
         optimizer.step()
-        if step == 1 or step % 10 == 0 or step == args.steps:
-            print(f'Step {step}/{args.steps}: loss={float(loss.detach()):.6f}', flush=True)
-    final = evaluate(model, val_rows)
+        if step == start + 1 or step % 10 == 0 or step == args.steps:
+            print(f'Step {step}/{args.steps}: loss={float(loss.detach()):.6f}; targets={step * args.batch_size}', flush=True)
+        if step % args.save_every == 0 or step == args.steps:
+            checkpoint(step)
+    final = evaluate_batches(model, val_buckets, args.batch_size)
     print(f'Validation after: {final:.6f}; byte perplexity={math.exp(min(final, 80)):.4f}', flush=True)
-    save(args.out, model, sha, args, initial, final)
-    print(f'Saved experimental adapter: {args.out}', flush=True)
+    checkpoint(args.steps, final)
 
 def chat(args):
     state = restore(args.checkpoint)
@@ -180,7 +221,11 @@ def main():
     t.add_argument('--train', required=True)
     t.add_argument('--val', required=True)
     t.add_argument('--out', required=True)
-    t.add_argument('--init', help='Warm-start a saved text/chat adapter')
+    source = t.add_mutually_exclusive_group()
+    source.add_argument('--init', help='Warm-start a saved text/chat adapter')
+    source.add_argument('--resume', help='Resume optimizer and sampler from a batched checkpoint')
+    t.add_argument('--batch-size', type=int, default=1)
+    t.add_argument('--save-every', type=int, default=100)
     t.add_argument('--revision', default='main', help='Resolved to immutable commit before loading')
     t.add_argument('--steps', type=int, default=10)
     t.add_argument('--context', type=int, default=128)
