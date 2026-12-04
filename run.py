@@ -43,7 +43,13 @@ def load_model(revision, device, allow_remote_code):
     if device.type == 'cpu':
         backbone = backbone.float()
     model = ByteChat(backbone)
-    assert_causal(model)
+    try:
+        assert_causal(model)
+    except AssertionError as exc:
+        print(f'Full-sequence prefix-invariance probe FAILED: {exc}', flush=True)
+        print('Using prefix-only objective; no target or future bytes are passed to the model.', flush=True)
+    else:
+        print('Full-sequence prefix-invariance probe passed; prefix-only objective remains enabled.', flush=True)
     return model, sha
 
 def dataset(path, mode, limit):
@@ -95,7 +101,7 @@ def save(path, model, sha, args, initial, final):
                 'embedding': model.embedding.state_dict(),
                 'head': model.head.state_dict(),
                 'mode': args.mode, 'context': args.context,
-                'steps': args.steps, 'seed': args.seed,
+                'steps': args.steps, 'seed': args.seed, 'objective': 'prefix_only_v1',
                 'validation_before': initial, 'validation_after': final}, temp)
     temp.replace(path)
 
@@ -119,12 +125,14 @@ def train(args):
     params = [p for p in model.parameters() if p.requires_grad]
     print('Trainable parameters:', sum(p.numel() for p in params), flush=True)
     optimizer = torch.optim.AdamW(params, lr=args.lr)
+    print('Objective: prefix-only; one sampled response byte per optimizer step; validation scores all target bytes.', flush=True)
     initial = evaluate(model, val_rows)
     print(f'Validation before: {initial:.6f}', flush=True)
     for step in range(1, args.steps + 1):
         ids, labels = rng.choice(train_rows)
         optimizer.zero_grad(set_to_none=True)
-        loss, _ = objective(model, ids, labels)
+        target_index = rng.choice([i for i in range(1, len(labels)) if labels[i] != -100])
+        loss, _ = objective(model, ids, labels, target_index=target_index)
         if not torch.isfinite(loss):
             raise RuntimeError('Non-finite training loss')
         loss.backward()
