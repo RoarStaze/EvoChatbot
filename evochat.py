@@ -41,13 +41,25 @@ class ByteChat(nn.Module):
         hidden = self.backbone(inputs_embeds=self.embedding(ids).to(self.backbone.embed_tokens.weight.dtype), attention_mask=None, use_cache=False, return_dict=True).last_hidden_state
         return self.head(hidden.float())
 
-def objective(model, ids, labels):
+def objective(model, ids, labels, target_index=None):
+    """Predict each target using only its preceding bytes, never the suffix."""
+    if len(ids) != len(labels):
+        raise ValueError('Input and label lengths differ')
+    positions = [i for i in range(1, len(labels)) if labels[i] != -100]
+    if target_index is not None:
+        if target_index not in positions:
+            raise ValueError('Invalid or masked target index')
+        positions = [target_index]
+    if not positions:
+        raise ValueError('No supervised targets')
     device = next(model.parameters()).device
-    x = torch.tensor([ids], device=device)
-    y = torch.tensor(labels[1:], device=device)
-    logits = model(x)[0, :-1]
-    count = int((y != -100).sum())
-    return F.cross_entropy(logits, y), count
+    losses = []
+    for i in positions:
+        prefix = torch.tensor([ids[:i]], device=device)
+        target = torch.tensor([labels[i]], device=device)
+        logits = model(prefix)[:, -1, :]
+        losses.append(F.cross_entropy(logits, target))
+    return torch.stack(losses).mean(), len(positions)
 
 @torch.no_grad()
 def assert_causal(model):
