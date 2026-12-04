@@ -62,3 +62,15 @@ These step counts are examples, not a claim that they are sufficient. The checkp
 - Third-party PyTorch port source: https://github.com/Aquiles-ai/Evo2-transformers
 
 Upstream model and code remain subject to their respective licenses and use terms.
+
+## Milestone 3: bounded language pilot
+
+The preparation script streams only a bounded prefix of the revision-pinned [TinyStories corpus](https://huggingface.co/datasets/roneneldan/TinyStories) (CDLA-Sharing-1.0), using the official distinct training and validation text files. It records SHA-256 hashes and exact-deduplicates chunks; this does not establish semantic or story-level non-overlap. Short chunks, whitespace normalization and inserted BOS/EOS are pilot compromises, not ideal long-context training data. No corpus contents are committed. Review source license terms before redistribution.
+
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+& $py prepare_text.py --context 64 --train-records 1024 --val-records 8
+& $py run.py train --mode text --device cuda --allow-remote-code --revision eafee7d7a2cd50b3908b39f8b1f9997c7e50d12c --train artifacts/corpus/train.jsonl --val artifacts/corpus/val.jsonl --context 64 --steps 1000 --out artifacts/text-pilot.pt
+```
+
+Start from a freshly initialized text interface, not the two-step chat smoke adapter. The prefix-only objective trains one supervised byte per optimizer update and evaluates every validation byte. The pilot uses eight validation records to limit runtime, not as an adequate benchmark. The saved text adapter is not yet conversation-trained. A matched random-backbone control, faster safe training and checkpoint/resume are subsequent tasks.
