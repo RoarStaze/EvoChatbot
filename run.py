@@ -13,6 +13,7 @@ from evochat import ByteChat, record, objective, assert_causal, prompt_ids, gene
 from batching import PrefixBuckets, batch_loss, evaluate_batches, assert_batch_independent
 
 from lora import install_lora, export_lora, restore_lora
+from epoch_sampler import EpochSampler
 
 BASE = 'Aquiles-ai/Evo2-1B-Base'
 FORMAT = 1
@@ -24,7 +25,7 @@ def device_for(name):
         raise RuntimeError('CUDA unavailable; install a CUDA-enabled PyTorch build.')
     return torch.device(name)
 
-def load_model(revision, device, allow_remote_code):
+def load_model(revision, device, allow_remote_code, backbone_fp32=False):
     if not allow_remote_code:
         raise ValueError('Review the upstream model code and pass --allow-remote-code to authorize execution.')
     from huggingface_hub import model_info
@@ -44,9 +45,9 @@ def load_model(revision, device, allow_remote_code):
         raise RuntimeError('Unexpected architecture; expected the Evo 2 1B port.')
     del source
     # Preserve checkpoint dtypes on GPU; CPU float32 is a slow fallback.
-    backbone = backbone.to(device)
-    if device.type == 'cpu':
+    if device.type == 'cpu' or backbone_fp32:
         backbone = backbone.float()
+    backbone = backbone.to(device)
     model = ByteChat(backbone)
     try:
         assert_causal(model)
@@ -123,6 +124,7 @@ def train(args):
     if train_keys & val_keys:
         raise ValueError('Exact prompt/text overlap between train and validation')
     train_buckets, val_buckets = PrefixBuckets(train_rows), PrefixBuckets(val_rows)
+    epoch_sampler = EpochSampler(train_buckets, args.batch_size, args.seed) if args.sampling == 'epoch' else None
     state = restore(args.resume or args.init) if (args.resume or args.init) else None
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
@@ -132,6 +134,8 @@ def train(args):
               'batch_size': args.batch_size, 'seed': args.seed, 'device': str(device),
               'train_sha256': hashlib.sha256(Path(args.train).read_bytes()).hexdigest(),
               'val_sha256': hashlib.sha256(Path(args.val).read_bytes()).hexdigest()}
+    if epoch_sampler is not None:
+        config['sampling'] = 'epoch_v1'
     saved_lora = state.get('lora') if state else None
     if args.lora_rank is None:
         lora_config = saved_lora['config'] if saved_lora else None
@@ -175,11 +179,15 @@ def train(args):
         initial = evaluate_batches(model, val_buckets, args.batch_size)
     if start >= args.steps:
         raise ValueError('--steps must exceed the saved step when resuming')
-    print(f'Objective: independent prefixes; {args.batch_size} sampled targets/update; {val_buckets.count} validation targets.', flush=True)
+    print(f'Objective: independent prefixes; up to {args.batch_size} targets/update; {val_buckets.count} validation targets.', flush=True)
+    print(f'Sampling: {args.sampling}; training targets available: {train_buckets.count}', flush=True)
+    if epoch_sampler is not None:
+        print(f'Batches per epoch: {epoch_sampler.batches_per_epoch}; targets planned: {epoch_sampler.targets_after(args.steps)}', flush=True)
     print(f'Validation before: {initial:.6f}', flush=True)
 
     def checkpoint(step, final=None):
-        progress = {'step': step, 'config': config, 'optimizer': optimizer.state_dict(),
+        targets = epoch_sampler.targets_after(step) if epoch_sampler is not None else step * args.batch_size
+        progress = {'step': step, 'targets': targets, 'config': config, 'optimizer': optimizer.state_dict(),
                     'rng': rng.getstate(), 'torch_rng': torch.get_rng_state(),
                     'cuda_rng': torch.cuda.get_rng_state(device) if device.type == 'cuda' else None}
         save(args.out, model, sha, args, initial, final, progress)
@@ -187,7 +195,7 @@ def train(args):
 
     for step in range(start + 1, args.steps + 1):
         optimizer.zero_grad(set_to_none=True)
-        batch = train_buckets.sample(rng, args.batch_size)
+        batch = epoch_sampler.batch_at(step-1) if epoch_sampler is not None else train_buckets.sample(rng, args.batch_size)
         loss = batch_loss(model, train_rows, batch)
         if not torch.isfinite(loss):
             raise RuntimeError('Non-finite training loss')
@@ -195,7 +203,8 @@ def train(args):
         torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
         optimizer.step()
         if step == start + 1 or step % 10 == 0 or step == args.steps:
-            print(f'Step {step}/{args.steps}: loss={float(loss.detach()):.6f}; targets={step * args.batch_size}', flush=True)
+            targets = epoch_sampler.targets_after(step) if epoch_sampler is not None else step * args.batch_size
+            print(f'Step {step}/{args.steps}: loss={float(loss.detach()):.6f}; targets={targets}', flush=True)
         if step % args.save_every == 0 or step == args.steps:
             checkpoint(step)
     final = evaluate_batches(model, val_buckets, args.batch_size)
@@ -244,6 +253,7 @@ def main():
     t.add_argument('--lora-layers', type=int, default=4)
     t.add_argument('--lora-alpha', type=float, default=16.0)
     t.add_argument('--batch-size', type=int, default=1)
+    t.add_argument('--sampling', choices=['random', 'epoch'], default='random', help='Epoch mode visits each eligible target once per shuffled epoch; repeat this flag on resume')
     t.add_argument('--save-every', type=int, default=100)
     t.add_argument('--revision', default='main', help='Resolved to immutable commit before loading')
     t.add_argument('--steps', type=int, default=10)

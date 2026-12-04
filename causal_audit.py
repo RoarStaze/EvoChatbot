@@ -101,6 +101,7 @@ def main():
     parser.add_argument('--allow-remote-code', action='store_true')
     parser.add_argument('--batch-sizes', type=int, nargs='+', default=[4,8,16])
     parser.add_argument('--steps', type=int, default=20)
+    parser.add_argument('--backbone-fp32', action='store_true', help='Run diagnostics using float32 backbone arithmetic, disabling TF32')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     if args.steps < 1 or any(n < 1 for n in args.batch_sizes):
@@ -109,7 +110,10 @@ def main():
     rows, _ = dataset(args.data, state['mode'], state['context'])
     device = device_for(args.device)
     torch.manual_seed(42)
-    model, sha = load_model(state['revision'], device, args.allow_remote_code)
+    if args.backbone_fp32:
+        torch.set_float32_matmul_precision('highest')
+        torch.backends.cudnn.allow_tf32 = False
+    model, sha = load_model(state['revision'], device, args.allow_remote_code, backbone_fp32=args.backbone_fp32)
     if sha != state['revision']:
         raise RuntimeError('Checkpoint revision mismatch')
     apply(model, state)
@@ -136,6 +140,7 @@ def main():
         print(json.dumps(result), flush=True)
     report = {'revision': sha, 'checkpoint': args.checkpoint, 'device': str(device),
               'backbone_dtype': str(model.backbone.embed_tokens.weight.dtype), 'torch': str(torch.__version__),
+              'backbone_fp32_requested': args.backbone_fp32,
               'all_probes_passed': all(c['passed'] for c in cases), 'parallel_training_enabled': False,
               'cases': cases, 'prefix_benchmarks': benchmarks}
     args.out.parent.mkdir(parents=True, exist_ok=True)
