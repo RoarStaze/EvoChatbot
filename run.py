@@ -12,6 +12,8 @@ from evochat import ByteChat, record, objective, assert_causal, prompt_ids, gene
 
 from batching import PrefixBuckets, batch_loss, evaluate_batches, assert_batch_independent
 
+from lora import install_lora, export_lora, restore_lora
+
 BASE = 'Aquiles-ai/Evo2-1B-Base'
 FORMAT = 1
 
@@ -95,6 +97,7 @@ def restore(path):
 def apply(model, state):
     model.embedding.load_state_dict(state['embedding'], strict=True)
     model.head.load_state_dict(state['head'], strict=True)
+    restore_lora(model, state.get('lora'))
 
 def save(path, model, sha, args, initial, final, progress):
     path = Path(path)
@@ -103,6 +106,7 @@ def save(path, model, sha, args, initial, final, progress):
     torch.save({'format': FORMAT, 'base': BASE, 'revision': sha,
                 'embedding': model.embedding.state_dict(),
                 'head': model.head.state_dict(),
+                'lora': export_lora(model),
                 'mode': args.mode, 'context': args.context,
                 'steps': progress['step'], 'seed': args.seed, 'objective': 'prefix_batched_v2',
                 'progress': progress,
@@ -128,6 +132,15 @@ def train(args):
               'batch_size': args.batch_size, 'seed': args.seed, 'device': str(device),
               'train_sha256': hashlib.sha256(Path(args.train).read_bytes()).hexdigest(),
               'val_sha256': hashlib.sha256(Path(args.val).read_bytes()).hexdigest()}
+    saved_lora = state.get('lora') if state else None
+    if args.lora_rank is None:
+        lora_config = saved_lora['config'] if saved_lora else None
+    else:
+        lora_config = dict(rank=args.lora_rank, layers=args.lora_layers, alpha=args.lora_alpha)
+    if saved_lora and saved_lora['config'] != lora_config:
+        raise ValueError('Cannot change LoRA configuration on an adapted checkpoint')
+    if lora_config is not None:
+        config['lora'] = lora_config
     progress = state.get('progress') if args.resume else None
     if args.resume and (not progress or progress.get('config') != config):
         raise ValueError('Resume requires a batched checkpoint with the same dataset and training configuration. Use --init for a new run.')
@@ -136,6 +149,9 @@ def train(args):
         if sha != state['revision']:
             raise RuntimeError('Checkpoint revision mismatch')
         apply(model, state)
+    if lora_config is not None:
+        install_lora(model, **lora_config)
+        print(f'Internal low-rank adaptation: {lora_config}', flush=True)
     if args.batch_size > 1:
         try:
             assert_batch_independent(model)
@@ -224,6 +240,9 @@ def main():
     source = t.add_mutually_exclusive_group()
     source.add_argument('--init', help='Warm-start a saved text/chat adapter')
     source.add_argument('--resume', help='Resume optimizer and sampler from a batched checkpoint')
+    t.add_argument('--lora-rank', type=int, default=None, help='Enable internal low-rank adaptation; inherit checkpoint configuration when omitted')
+    t.add_argument('--lora-layers', type=int, default=4)
+    t.add_argument('--lora-alpha', type=float, default=16.0)
     t.add_argument('--batch-size', type=int, default=1)
     t.add_argument('--save-every', type=int, default=100)
     t.add_argument('--revision', default='main', help='Resolved to immutable commit before loading')
